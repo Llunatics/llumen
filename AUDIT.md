@@ -1,3 +1,85 @@
+# Audit — llumen v1.2.0 (2026-12-07)
+
+Upgrade build: directive-aware CSP evaluation, replacing the
+substring checks admitted as basic-strength-only in earlier audits.
+Verified offline (63/63 tests) plus adversarial probes against the
+new evaluator.
+
+## What changed
+
+1. **CSP is parsed per directive, not substring-matched.**
+   `parse_csp` splits repeated headers (combined with `", "`) into
+   policies that intersect, lower-cases directive names and source
+   tokens, and keeps the first occurrence of each directive — later
+   duplicates are ignored by browsers, so a trailing
+   `script-src 'self'` no longer launders an earlier
+   `script-src 'unsafe-inline'`, and vice versa.
+2. **Fallbacks follow the spec.** `script-src` (and
+   `script-src-elem`/`-attr`) and `object-src` fall back to
+   `default-src`; `base-uri` and `frame-ancestors` do not. A policy
+   with only `default-src 'self'` now reports the missing `base-uri`
+   instead of reading as fully strong.
+3. **`'unsafe-inline'`/`'unsafe-eval'` only count for scripts.**
+   `style-src 'unsafe-inline'` is no longer penalized. Inline script
+   elements (`script-src-elem`) and event-handler attributes
+   (`script-src-attr`) are checked separately; a nonce or hash source
+   neutralizes `'unsafe-inline'` in the list it sits in, matching
+   CSP2+ browsers, so the standard nonce-plus-fallback pattern scores
+   full marks instead of being flagged.
+4. **Presence alone earns nothing.** The CSP 25 is now a documented
+   sub-rubric (restricted `default-src` 5, inline blocked 4, no
+   `'unsafe-eval'` 3, restricted script sources 3, restricted
+   effective `object-src` 5, restricted `base-uri` 5). A hollow
+   policy such as `frame-ancestors 'none'` alone scores 0 CSP points
+   and reports that scripts are unrestricted. Wildcard and
+   bare-scheme script sources (`*`, `https:`, `data:`) are flagged
+   as overly broad; a subdomain wildcard is not.
+5. **`frame-ancestors` is graded, not just detected.** A restrictive
+   value earns the framing points; `frame-ancestors *` (or `https:`)
+   earns none and is reported, even next to `X-Frame-Options: DENY`,
+   because CSP overrides XFO in modern browsers. Report-only CSP is
+   reported as not enforced instead of as missing.
+
+## Verification
+
+- Offline suite: **51 → 63 tests, all green.** Twelve new tests cover
+  style-keyword exemption, nonce/hash neutralization, object/base-uri
+  fallback asymmetry, hollow-policy scoring, `frame-ancestors *`
+  overriding XFO, duplicate-directive first-wins (both orders),
+  multi-policy intersection, broad scheme sources, `default-src *`
+  overridden by specific directives, `script-src-attr`, report-only,
+  and parser case handling. Two pre-existing expectations were
+  updated for the new rubric (unsafe-inline and frame-ancestors
+  cases), and the full-header fixture now carries an ideal CSP
+  (`object-src 'none'; base-uri 'self'; frame-ancestors 'none'`
+  added) so it still scores 100 with no findings.
+- Adversarial probes: `object-src 'none' *` and `base-uri *` flagged
+  broad (`'none'` does not rescue a wildcard); unquoted
+  `unsafe-inline` treated as a host source, as browsers do;
+  upper-case directives/keywords recognized; `script-src [/link]`
+  cannot inject markup (CSP findings are static strings); a
+  100k-token policy grades in ~0.26 s.
+
+## Honest limitations (updated)
+
+- Header grading is still a rubric, not an audit: it does not judge
+  whether an allowlisted host is trustworthy, whether nonces are
+  unpredictable, or whether the policy stops XSS in a given app.
+  `'unsafe-inline'` in `style-src` is deliberately not penalized.
+- The dangling-SAN check still depends on the system resolver;
+  timed-out lookups are reported as unknown, never as dangling.
+- No cipher-suite or protocol-downgrade testing (testssl.sh's job),
+  no crawling, no active enumeration — by design.
+
+## Verdict
+
+v1.2.0 closes the header-grading gap the README admitted: CSP scores
+now reflect what the policy actually restricts, in both directions —
+hollow policies score less, correct nonce policies score more. The
+tool remains a fast, batch-safe TLS + header triage aid.
+
+---
+
 # Audit — llumen v1.1.1 (2026-11-24, Selasa)
 
 First audit of the v1.1.0 upgrade (built 2026-11-23). Baseline suite

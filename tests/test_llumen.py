@@ -29,13 +29,21 @@ from cryptography.x509.oid import NameOID
 
 from llumen import cli
 from llumen.dns_check import check_sans, dangling_sans, resolves
-from llumen.header_check import fetch_headers, grade_for_score, grade_headers
+from llumen.header_check import (
+    fetch_headers,
+    grade_for_score,
+    grade_headers,
+    parse_csp,
+)
 from llumen.targets import Target, TargetError, load_targets, parse_target
 from llumen.tls_probe import parse_certificate, probe_tls
 
 FULL_HEADERS = {
     "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
-    "Content-Security-Policy": "default-src 'self'; script-src 'self'",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; object-src 'none'; "
+        "base-uri 'self'; frame-ancestors 'none'"
+    ),
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "strict-origin-when-cross-origin",
@@ -570,14 +578,154 @@ class TestGradeHeaders(unittest.TestCase):
     def test_csp_unsafe_inline_not_strong(self):
         headers = {"content-security-policy": "default-src 'self' 'unsafe-inline'"}
         score, findings = grade_headers(headers)
-        self.assertEqual(score, 12 + 10)  # half CSP + no-disclosure
+        # CSP 16/25: default-src 5 + eval 3 + sources 3 + object-src
+        # (via fallback) 5; inline 0, base-uri 0. Plus no-disclosure.
+        self.assertEqual(score, 16 + 10)
         self.assertTrue(any("unsafe-inline" in f for f in findings))
 
     def test_csp_frame_ancestors_counts_as_framing(self):
         headers = {"content-security-policy": "default-src 'self'; frame-ancestors 'none'"}
         score, findings = grade_headers(headers)
         self.assertFalse(any("framing" in f for f in findings))
-        self.assertEqual(score, 25 + 15 + 10)
+        # CSP 20/25 (no base-uri) + framing 15 + no-disclosure 10.
+        self.assertEqual(score, 20 + 15 + 10)
+
+    # --- directive-aware CSP (v1.2.0) ---
+
+    IDEAL_CSP = (
+        "default-src 'self'; script-src 'self'; object-src 'none'; "
+        "base-uri 'self'"
+    )
+
+    def test_csp_style_unsafe_keywords_not_penalized(self):
+        # 'unsafe-inline'/'unsafe-eval' in style-src do not govern
+        # scripts; the old substring check flagged them anyway.
+        headers = {
+            "content-security-policy": self.IDEAL_CSP
+            + "; style-src 'unsafe-inline' 'unsafe-eval'"
+        }
+        score, findings = grade_headers(headers)
+        self.assertEqual(score, 25 + 10)  # full CSP + no-disclosure
+        self.assertFalse(any("unsafe" in f for f in findings))
+
+    def test_csp_nonce_and_hash_neutralize_unsafe_inline(self):
+        for source in ("'nonce-abc12345xyz'", "'sha256-abc12345xyz='"):
+            headers = {
+                "content-security-policy": (
+                    "default-src 'self'; "
+                    f"script-src {source} 'unsafe-inline'; "
+                    "object-src 'none'; base-uri 'self'"
+                )
+            }
+            score, findings = grade_headers(headers)
+            self.assertEqual(score, 25 + 10, source)
+            self.assertFalse(any("unsafe-inline" in f for f in findings))
+
+    def test_csp_fallbacks_object_yes_base_uri_no(self):
+        # object-src falls back to default-src; base-uri does not.
+        headers = {"content-security-policy": "default-src 'self'"}
+        score, findings = grade_headers(headers)
+        self.assertEqual(score, 20 + 10)  # CSP 20/25 + no-disclosure
+        self.assertTrue(any("missing base-uri" in f for f in findings))
+        self.assertFalse(any("object-src" in f for f in findings))
+
+    def test_csp_frame_ancestors_only_is_hollow(self):
+        # Presence alone earns no CSP points: this policy restricts
+        # framing but leaves scripts completely unrestricted.
+        headers = {"content-security-policy": "frame-ancestors 'none'"}
+        score, findings = grade_headers(headers)
+        self.assertEqual(score, 0 + 15 + 10)  # CSP 0 + framing + disclosure
+        self.assertTrue(any("does not restrict scripts" in f for f in findings))
+
+    def test_csp_frame_ancestors_star_overrides_xfo(self):
+        headers = {
+            "content-security-policy": self.IDEAL_CSP + "; frame-ancestors *",
+            "x-frame-options": "DENY",
+        }
+        score, findings = grade_headers(headers)
+        self.assertEqual(score, 25 + 10)  # no framing points despite DENY
+        self.assertTrue(any("frame-ancestors allows" in f for f in findings))
+
+    def test_csp_duplicate_directive_first_wins(self):
+        safe_first = {
+            "content-security-policy": (
+                "default-src 'self'; script-src 'self'; "
+                "script-src 'unsafe-inline'; object-src 'none'; "
+                "base-uri 'self'"
+            )
+        }
+        unsafe_first = {
+            "content-security-policy": (
+                "default-src 'self'; script-src 'unsafe-inline'; "
+                "script-src 'self'; object-src 'none'; base-uri 'self'"
+            )
+        }
+        self.assertEqual(grade_headers(safe_first)[0], 25 + 10)
+        score, findings = grade_headers(unsafe_first)
+        self.assertEqual(score, 21 + 10)  # inline points lost
+        self.assertTrue(any("unsafe-inline" in f for f in findings))
+
+    def test_csp_multiple_policies_intersect(self):
+        # Two CSP headers combined with ", ": the restrictive second
+        # policy blocks the inline scripts the first one allows.
+        headers = {
+            "content-security-policy": (
+                "script-src 'unsafe-inline', "
+                "default-src 'self'; object-src 'none'; base-uri 'self'"
+            )
+        }
+        score, findings = grade_headers(headers)
+        self.assertEqual(score, 25 + 10)
+        self.assertFalse(any("unsafe-inline" in f for f in findings))
+
+    def test_csp_broad_script_scheme_flagged(self):
+        headers = {
+            "content-security-policy": (
+                "default-src 'self'; script-src https:; "
+                "object-src 'none'; base-uri 'self'"
+            )
+        }
+        score, findings = grade_headers(headers)
+        self.assertEqual(score, 22 + 10)  # script-source points lost
+        self.assertTrue(any("script sources are overly broad" in f for f in findings))
+
+    def test_csp_default_star_overridden_by_specific_directives(self):
+        headers = {
+            "content-security-policy": (
+                "default-src *; script-src 'self'; object-src 'none'; "
+                "base-uri 'self'"
+            )
+        }
+        score, findings = grade_headers(headers)
+        self.assertEqual(score, 20 + 10)  # only default-src points lost
+        self.assertTrue(any("default-src is" in f for f in findings))
+        self.assertFalse(any("script" in f for f in findings))
+
+    def test_csp_script_src_attr_unsafe_inline_flagged(self):
+        headers = {
+            "content-security-policy": self.IDEAL_CSP
+            + "; script-src-attr 'unsafe-inline'"
+        }
+        score, findings = grade_headers(headers)
+        self.assertEqual(score, 21 + 10)
+        self.assertTrue(any("unsafe-inline" in f for f in findings))
+
+    def test_csp_report_only_not_enforced(self):
+        headers = {
+            "content-security-policy-report-only": "default-src 'self'"
+        }
+        score, findings = grade_headers(headers)
+        self.assertEqual(score, 10)  # no-disclosure only
+        self.assertTrue(any("report-only" in f for f in findings))
+
+    def test_parse_csp_case_insensitive_first_wins(self):
+        policies = parse_csp(
+            "DEFAULT-SRC 'SELF'; Script-Src 'none'; script-src *"
+        )
+        self.assertEqual(
+            policies,
+            [{"default-src": ["'self'"], "script-src": ["'none'"]}],
+        )
 
     def test_version_disclosure_loses_points(self):
         score, findings = grade_headers({"server": "Apache/2.4.41"})

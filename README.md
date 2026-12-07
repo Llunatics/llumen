@@ -23,6 +23,16 @@ a sanity check on your own fleet, or feeding an EASM inventory.
   X-Frame-Options / `frame-ancestors`, X-Content-Type-Options,
   Referrer-Policy, and Permissions-Policy are scored on a documented
   100-point rubric and graded A+ to F, with concrete findings.
+- **Directive-aware CSP evaluation** — the policy is parsed per
+  directive (first occurrence wins; repeated headers intersect), not
+  substring-matched. `script-src` and `object-src` fall back to
+  `default-src`, `base-uri` and `frame-ancestors` do not;
+  `'unsafe-inline'` / `'unsafe-eval'` only count where they govern
+  scripts (a `style-src 'unsafe-inline'` is not penalized), a nonce or
+  hash source neutralizes `'unsafe-inline'` as it does in CSP2+
+  browsers, and wildcard or bare-scheme script sources (`*`, `https:`)
+  are flagged as overly broad. A hollow policy — say, only
+  `frame-ancestors` — earns no CSP points for mere presence.
 - **Passive takeover hints** — SAN hostnames (other than the target itself
   and wildcards) that no longer resolve in DNS are flagged as possible
   dangling names. Passive only: no brute-forcing, no crawling, no active
@@ -117,19 +127,26 @@ targets, `130` interrupted with Ctrl-C.
   Valid    : valid
   SANs     : github.com, www.github.com
   Headers  : grade B (72) [https 200]
-  - CSP allows 'unsafe-inline'
+  - CSP allows 'unsafe-inline' for scripts
   - missing Permissions-Policy
 ```
 
 ## How the header grade works
 
 100 points total: HSTS 20 (full points need `max-age` ≥ 1 year and
-`includeSubDomains`), CSP 25 (half for presence, the rest only if no
-`'unsafe-inline'`, `'unsafe-eval'`, or wildcard sources), framing
-protection 15, `X-Content-Type-Options: nosniff` 10, a strong
-Referrer-Policy 10, Permissions-Policy 10, and no version disclosure in
-`Server` / `X-Powered-By` 10. Grades: A+ ≥ 95, A ≥ 85, B ≥ 70, C ≥ 55,
-D ≥ 40, F below that. The rubric is a triage signal, not an audit.
+`includeSubDomains`), CSP 25, framing protection 15,
+`X-Content-Type-Options: nosniff` 10, a strong Referrer-Policy 10,
+Permissions-Policy 10, and no version disclosure in `Server` /
+`X-Powered-By` 10. Grades: A+ ≥ 95, A ≥ 85, B ≥ 70, C ≥ 55, D ≥ 40,
+F below that. The rubric is a triage signal, not an audit.
+
+The CSP 25 breaks down as: restricted `default-src` 5, inline scripts
+blocked 4, no `'unsafe-eval'` for scripts 3, restricted script
+sources 3, restricted effective `object-src` 5, and restricted
+`base-uri` 5. Framing points come from a restrictive
+`frame-ancestors` when present (it overrides X-Frame-Options, so
+`frame-ancestors *` earns nothing next to `X-Frame-Options: DENY`),
+otherwise from X-Frame-Options itself.
 
 ## Limitations
 
@@ -150,8 +167,10 @@ D ≥ 40, F below that. The rubric is a triage signal, not an audit.
   answers for every name (wildcard DNS, captive portals, intercepting
   proxies) will suppress hints. Lookups that time out are reported as
   unknown (`dns_timeouts` in JSON), never as dangling.
-- Header grading evaluates presence and basic strength only — it does not
-  judge whether a CSP actually stops XSS in a given application.
+- Header grading is a rubric over presence and basic strength. The CSP
+  check is directive-aware, but it does not judge whether an allowlisted
+  host is trustworthy, whether nonces are actually unpredictable, or
+  whether the policy stops XSS in a given application.
 
 ## Development
 

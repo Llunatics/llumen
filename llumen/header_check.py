@@ -4,14 +4,24 @@ Presence and basic strength of the standard defensive header set:
 Strict-Transport-Security, Content-Security-Policy, X-Frame-Options
 (or CSP ``frame-ancestors``), X-Content-Type-Options, Referrer-Policy,
 and Permissions-Policy. Version disclosure via ``Server`` /
-``X-Powered-By`` costs a few points. The rubric is intentionally
-simple, documented, and deterministic — it is a triage signal, not a
+``X-Powered-By`` costs a few points.
+
+The CSP check is directive-aware: directives are parsed (first
+occurrence wins, per spec), fetch directives fall back to
+``default-src`` where the spec says they do (``script-src``,
+``object-src``) and not where it does not (``base-uri``,
+``frame-ancestors``), ``'unsafe-inline'``/``'unsafe-eval'`` only count
+where they govern scripts (not, say, ``style-src``), and a nonce or
+hash source neutralizes ``'unsafe-inline'`` for script elements, as
+CSP2+ browsers ignore it then. The rubric is intentionally simple,
+documented, and deterministic — it is a triage signal, not a
 substitute for a full web security audit.
 """
 
 from __future__ import annotations
 
 import http.client
+import re
 import ssl
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
@@ -42,6 +52,37 @@ STRONG_REFERRER = {
 }
 
 HSTS_STRONG_AGE = 31_536_000  # one year
+
+# CSP sub-rubric (sums to POINTS["csp"] = 25). Presence alone earns
+# nothing: a policy that only sets frame-ancestors, for example, does
+# not restrict scripts at all and scores 0 here (framing is graded
+# separately). 'unsafe-inline' in style-src is not penalized — style
+# injection is a far weaker primitive than script injection, and
+# flagging it drowned the script signal in noise.
+CSP_POINTS = {
+    "default_src": 5,  # default-src present and not overly broad
+    "script_inline": 4,  # inline scripts blocked (or nonce/hash-gated)
+    "script_eval": 3,  # 'unsafe-eval' absent from effective script-src
+    "script_sources": 3,  # script sources restricted (no */scheme:)
+    "object_src": 5,  # effective object-src restricted
+    "base_uri": 5,  # base-uri present and restricted (no fallback)
+}
+
+# Fallback chains for fetch directives (CSP spec): the first directive
+# present in the policy governs. base-uri and frame-ancestors are
+# deliberately absent — they never fall back to default-src.
+_CSP_FALLBACKS = {
+    "script-src": ("script-src", "default-src"),
+    "script-src-elem": ("script-src-elem", "script-src", "default-src"),
+    "script-src-attr": ("script-src-attr", "script-src", "default-src"),
+    "object-src": ("object-src", "default-src"),
+}
+
+_DIRECTIVE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+_SCHEME_SOURCE_RE = re.compile(r"^[a-z][a-z0-9+.-]*:$")
+_NONCE_OR_HASH_RE = re.compile(
+    r"^'(?:nonce|sha256|sha384|sha512)-[a-z0-9+/=_-]{8,}'$"
+)
 
 
 @dataclass
@@ -88,6 +129,178 @@ def _parse_hsts(value: str) -> tuple[int | None, bool]:
     return max_age, include_sub
 
 
+def parse_csp(value: str) -> list[dict[str, list[str]]]:
+    """Parse a Content-Security-Policy header value into policies.
+
+    Repeated CSP headers arrive combined with ``", "`` (see
+    ``_request_once``); a comma therefore separates policies, which
+    browsers enforce as an intersection. Within a policy, directives
+    are ``;``-separated, names are case-insensitive, and the first
+    occurrence of a directive wins (later duplicates are ignored by
+    browsers, so they are ignored here). Source tokens are
+    lower-cased: keywords, schemes, and hosts are case-insensitive,
+    and nonce/hash values are only checked for shape. Policies with
+    no recognizable directive are dropped.
+    """
+    policies: list[dict[str, list[str]]] = []
+    for raw_policy in value.split(","):
+        policy: dict[str, list[str]] = {}
+        for raw_directive in raw_policy.split(";"):
+            tokens = raw_directive.split()
+            if not tokens:
+                continue
+            name = tokens[0].lower()
+            if not _DIRECTIVE_NAME_RE.match(name) or name in policy:
+                continue
+            policy[name] = [token.lower() for token in tokens[1:]]
+        if policy:
+            policies.append(policy)
+    return policies
+
+
+def _effective_sources(
+    policy: dict[str, list[str]], directive: str
+) -> list[str] | None:
+    """Source list governing ``directive``, following CSP fallbacks.
+
+    Returns None when no directive in the fallback chain is present
+    (the resource type is unrestricted by this policy). An explicitly
+    present but empty directive returns ``[]`` — browsers treat it as
+    invalid, so it earns no credit anywhere below.
+    """
+    for name in _CSP_FALLBACKS.get(directive, (directive,)):
+        if name in policy:
+            return policy[name]
+    return None
+
+
+def _is_broad_source(token: str) -> bool:
+    """True for sources that allow (almost) any origin: ``*``, a bare
+    scheme (``https:``, ``data:``, ...), or a wildcard host
+    (``https://*``). A subdomain wildcard (``*.example.com``) is a
+    specific trust decision and does not count as broad."""
+    if token == "*" or _SCHEME_SOURCE_RE.match(token):
+        return True
+    if "://" in token:
+        host = token.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+        return host == "*"
+    return False
+
+
+def _restricted(sources: list[str] | None) -> bool:
+    """True when a source list actually restricts its resource type."""
+    return bool(sources) and not any(_is_broad_source(s) for s in sources)
+
+
+def _inline_blocked(
+    sources: list[str] | None, *, nonce_neutralizes: bool
+) -> bool:
+    """True when a source list blocks inline content.
+
+    ``'unsafe-inline'`` is ignored by CSP2+ browsers when a nonce or
+    hash source is present in the same list (script/style elements);
+    it is never neutralized for event-handler attributes, hence the
+    flag.
+    """
+    if not sources:
+        return False
+    if "'unsafe-inline'" not in sources:
+        return True
+    return nonce_neutralizes and any(
+        _NONCE_OR_HASH_RE.match(s) for s in sources
+    )
+
+
+def _grade_csp(policies: list[dict[str, list[str]]]) -> tuple[int, list[str]]:
+    """Score parsed CSP policies against CSP_POINTS.
+
+    Multiple policies intersect, so each protection passes when *any*
+    policy enforces it: a second policy allowing inline scripts does
+    not reopen what the first one blocks.
+    """
+    findings: list[str] = []
+    score = 0
+
+    def any_policy(predicate) -> bool:
+        return any(predicate(policy) for policy in policies)
+
+    # --- default-src: the catch-all for fetch directives
+    if any_policy(lambda p: _restricted(p.get("default-src"))):
+        score += CSP_POINTS["default_src"]
+    elif any_policy(lambda p: "default-src" in p):
+        findings.append(
+            "CSP default-src is empty or overly broad (wildcard/scheme source)"
+        )
+    else:
+        findings.append("CSP missing default-src")
+
+    # --- scripts: inline, eval, and external sources
+    script_lists = [_effective_sources(p, "script-src") for p in policies]
+    if not any(script_lists):
+        findings.append(
+            "CSP does not restrict scripts (no effective script-src/default-src)"
+        )
+    else:
+        # Inline script elements follow script-src-elem, event-handler
+        # attributes follow script-src-attr; both must block inline. A
+        # nonce/hash neutralizes 'unsafe-inline' in the list it sits
+        # in — including when that list is script-src governing both
+        # by fallback (the standard backward-compatible pattern) —
+        # but not in an explicit script-src-attr, whose handlers
+        # cannot carry a nonce.
+        def inline_blocked(policy: dict[str, list[str]]) -> bool:
+            return _inline_blocked(
+                _effective_sources(policy, "script-src-elem"),
+                nonce_neutralizes=True,
+            ) and _inline_blocked(
+                _effective_sources(policy, "script-src-attr"),
+                nonce_neutralizes="script-src-attr" not in policy,
+            )
+
+        if any_policy(inline_blocked):
+            score += CSP_POINTS["script_inline"]
+        else:
+            findings.append("CSP allows 'unsafe-inline' for scripts")
+        if any_policy(
+            lambda p: bool(_effective_sources(p, "script-src"))
+            and "'unsafe-eval'"
+            not in (_effective_sources(p, "script-src") or [])
+        ):
+            score += CSP_POINTS["script_eval"]
+        else:
+            findings.append("CSP allows 'unsafe-eval' for scripts")
+        if any_policy(
+            lambda p: _restricted(_effective_sources(p, "script-src-elem"))
+        ):
+            score += CSP_POINTS["script_sources"]
+        else:
+            findings.append(
+                "CSP script sources are overly broad (wildcard/scheme source)"
+            )
+
+    # --- object-src (falls back to default-src): plugin content
+    if any_policy(lambda p: _restricted(_effective_sources(p, "object-src"))):
+        score += CSP_POINTS["object_src"]
+    elif any_policy(lambda p: _effective_sources(p, "object-src") is not None):
+        findings.append(
+            "CSP object-src is empty or overly broad (wildcard/scheme source)"
+        )
+    else:
+        findings.append("CSP missing object-src (and no default-src fallback)")
+
+    # --- base-uri (no fallback): <base> tag injection
+    if any_policy(lambda p: _restricted(p.get("base-uri"))):
+        score += CSP_POINTS["base_uri"]
+    elif any_policy(lambda p: "base-uri" in p):
+        findings.append(
+            "CSP base-uri is empty or overly broad (wildcard/scheme source)"
+        )
+    else:
+        findings.append("CSP missing base-uri")
+
+    return score, findings
+
+
 def grade_headers(headers: dict[str, str]) -> tuple[int, list[str]]:
     """Grade a header dict (names must already be lower-cased)."""
     findings: list[str] = []
@@ -109,35 +322,37 @@ def grade_headers(headers: dict[str, str]) -> tuple[int, list[str]]:
     else:
         findings.append("missing Strict-Transport-Security")
 
-    # --- CSP
+    # --- CSP (directive-aware; see _grade_csp)
     csp = headers.get("content-security-policy", "")
-    if csp:
-        lowered = csp.lower()
-        score += POINTS["csp"] // 2
-        strong = True
-        if "'unsafe-inline'" in lowered:
-            findings.append("CSP allows 'unsafe-inline'")
-            strong = False
-        if "'unsafe-eval'" in lowered:
-            findings.append("CSP allows 'unsafe-eval'")
-            strong = False
-        # Wildcard as a source in default-src / script-src
-        for directive in lowered.split(";"):
-            directive = directive.strip()
-            if directive.startswith(("default-src", "script-src")):
-                sources = directive.split()[1:]
-                if "*" in sources:
-                    findings.append("CSP uses wildcard source (*)")
-                    strong = False
-        if strong:
-            score += POINTS["csp"] - POINTS["csp"] // 2
+    policies = parse_csp(csp) if csp.strip() else []
+    if policies:
+        csp_score, csp_findings = _grade_csp(policies)
+        score += csp_score
+        findings.extend(csp_findings)
+    elif headers.get("content-security-policy-report-only"):
+        findings.append(
+            "Content-Security-Policy is report-only (not enforced)"
+        )
     else:
         findings.append("missing Content-Security-Policy")
 
-    # --- Framing protection: X-Frame-Options or CSP frame-ancestors
+    # --- Framing protection: CSP frame-ancestors, else X-Frame-Options.
+    # frame-ancestors never falls back to default-src, and where it is
+    # present it overrides X-Frame-Options in modern browsers — so a
+    # permissive frame-ancestors (*) earns nothing even next to
+    # X-Frame-Options: DENY. With several policies (intersection), one
+    # restrictive frame-ancestors is enough.
     xfo = headers.get("x-frame-options", "").strip().upper()
-    frame_ancestors = "frame-ancestors" in csp.lower()
-    if xfo in ("DENY", "SAMEORIGIN") or frame_ancestors:
+    frame_lists = [
+        policy["frame-ancestors"]
+        for policy in policies
+        if policy.get("frame-ancestors")
+    ]
+    if any(_restricted(sources) for sources in frame_lists):
+        score += POINTS["framing"]
+    elif frame_lists:
+        findings.append("CSP frame-ancestors allows framing by any origin")
+    elif xfo in ("DENY", "SAMEORIGIN"):
         score += POINTS["framing"]
     elif xfo:
         score += POINTS["framing"] // 2
